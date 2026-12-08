@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react'
-import type { LampAction } from './lamp/commands'
-import { isNativeApp, lamp, type LampConfig, type LampResult, type ProtocolVersion } from './lamp/tuya'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { App } from '@capacitor/app'
+import { Haptics, ImpactStyle } from '@capacitor/haptics'
+import { BulbIcon, ColorWheel, ContrastIcon, LevelSlider, SpeedIcon, SunIcon, WhiteDial } from './components/Dials'
+import { hsvCss } from './lamp/colors'
+import type { LampAction, LampState } from './lamp/commands'
+import { createLiveSender, isNativeApp, lamp, type LampConfig, type LampResult, type ProtocolVersion } from './lamp/tuya'
 
 type Screen = 'home' | 'customize' | 'settings'
 type Mode = 'white' | 'color' | 'scenes' | 'effects'
@@ -81,9 +85,29 @@ const statusCopy: Record<Connection, string> = {
   setup: 'Setup required',
 }
 
+const HAPTICS_KEY = 'lampada.haptics'
+const EXIT_WINDOW_MS = 2000
+
+function readHapticsPreference() {
+  try {
+    return localStorage.getItem(HAPTICS_KEY) !== 'off'
+  } catch {
+    return true
+  }
+}
+
+function writeHapticsPreference(enabled: boolean) {
+  try {
+    localStorage.setItem(HAPTICS_KEY, enabled ? 'on' : 'off')
+  } catch {
+    // Storage unavailable: the choice lasts until the app closes.
+  }
+}
+
 export function LampController() {
   const [screen, setScreen] = useState<Screen>('home')
   const [mode, setMode] = useState<Mode>('white')
+  const [lightMode, setLightMode] = useState<string>('white')
   const [isOn, setIsOn] = useState(true)
   const [connection, setConnection] = useState<Connection>('checking')
   const [isSending, setIsSending] = useState(false)
@@ -91,23 +115,37 @@ export function LampController() {
   const [temperature, setTemperature] = useState(56)
   const [hue, setHue] = useState(222)
   const [saturation, setSaturation] = useState(82)
-  const [activeScene, setActiveScene] = useState('focus')
+  const [colorBrightness, setColorBrightness] = useState(80)
+  const [activeScene, setActiveScene] = useState('')
   const [activeEffect, setActiveEffect] = useState('breathe')
   const [effectSpeed, setEffectSpeed] = useState(42)
-
   const [lastError, setLastError] = useState('')
+  const [haptics, setHaptics] = useState(readHapticsPreference)
+  const [exitHint, setExitHint] = useState(false)
 
+  const applyState = useCallback((state: LampState) => {
+    if (state.isOn !== undefined) setIsOn(state.isOn)
+    if (state.mode !== undefined) setLightMode(state.mode)
+    if (state.brightness !== undefined) setBrightness(state.brightness)
+    if (state.temperature !== undefined) setTemperature(state.temperature)
+    if (state.hue !== undefined) setHue(state.hue)
+    if (state.saturation !== undefined) setSaturation(state.saturation)
+    if (state.colorBrightness !== undefined) setColorBrightness(state.colorBrightness)
+  }, [])
+
+  /** Updates the connection badge. Lamp state is only synced from status reads, not from command acks. */
   const applyResult = useCallback((result: LampResult) => {
     if (result.ok) {
       setConnection('connected')
       setLastError('')
-      if (typeof result.isOn === 'boolean') setIsOn(result.isOn)
     } else {
       setConnection(result.configured ? 'offline' : 'setup')
       setLastError(result.message)
     }
     return result.ok
   }, [])
+
+  const live = useMemo(() => createLiveSender(applyResult), [applyResult])
 
   const sendCommand = useCallback(
     async (body: LampAction) => {
@@ -123,52 +161,131 @@ export function LampController() {
 
   const checkConnection = useCallback(async () => {
     setConnection('checking')
-    return applyResult(await lamp.status())
-  }, [applyResult])
+    const result = await lamp.status()
+    if (result.ok) applyState(result.state)
+    return applyResult(result)
+  }, [applyResult, applyState])
 
+  // Read the lamp's real state on start, and again whenever the app comes back to the foreground.
   useEffect(() => {
     let active = true
     lamp.status().then((result) => {
-      if (active) applyResult(result)
+      if (!active) return
+      if (result.ok) {
+        applyState(result.state)
+        if (result.state.mode === 'colour') setMode('color')
+      }
+      applyResult(result)
+    })
+    const resume = App.addListener('resume', () => {
+      lamp.status().then((result) => {
+        if (result.ok) applyState(result.state)
+        applyResult(result)
+      })
     })
     return () => {
       active = false
+      void resume.then((handle) => handle.remove())
     }
-  }, [applyResult])
+  }, [applyResult, applyState])
 
-  const selectedColor = useMemo(() => `hsl(${hue} ${saturation}% 52%)`, [hue, saturation])
+  // Android back button: sub-screens go home; on home, press twice to exit.
+  const screenRef = useRef(screen)
+  screenRef.current = screen
+  useEffect(() => {
+    let lastPress = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const listener = App.addListener('backButton', () => {
+      if (screenRef.current !== 'home') {
+        setScreen('home')
+        return
+      }
+      const now = Date.now()
+      if (now - lastPress < EXIT_WINDOW_MS) {
+        void App.exitApp()
+        return
+      }
+      lastPress = now
+      setExitHint(true)
+      clearTimeout(timer)
+      timer = setTimeout(() => setExitHint(false), EXIT_WINDOW_MS)
+    })
+    return () => {
+      clearTimeout(timer)
+      void listener.then((handle) => handle.remove())
+    }
+  }, [])
+
+  const buzz = () => {
+    if (!haptics) return
+    Haptics.impact({ style: ImpactStyle.Light }).catch(() => undefined)
+  }
 
   const togglePower = async () => {
+    buzz()
     const next = !isOn
     setIsOn(next)
     await sendCommand({ action: 'power', value: next })
   }
 
-  const applyWhite = () =>
-    sendCommand({ action: 'white', brightness, temperature })
+  // Live controls: the UI updates immediately and the newest value is streamed to the lamp.
+  const sendWhite = (next: { brightness?: number; temperature?: number }) => {
+    const b = next.brightness ?? brightness
+    const t = next.temperature ?? temperature
+    setIsOn(true)
+    setLightMode('white')
+    setActiveScene('')
+    live.send({ action: 'white', brightness: b, temperature: t })
+  }
 
-  const applyColor = () =>
-    sendCommand({ action: 'color', brightness, hue, saturation })
+  const sendColor = (next: { hue?: number; saturation?: number; brightness?: number }) => {
+    const h = next.hue ?? hue
+    const s = next.saturation ?? saturation
+    const b = next.brightness ?? colorBrightness
+    setIsOn(true)
+    setLightMode('colour')
+    setActiveScene('')
+    live.send({ action: 'color', brightness: b, hue: h, saturation: s })
+  }
 
   const selectScene = (scene: (typeof scenes)[number]) => {
     setActiveScene(scene.id)
     setIsOn(true)
     if (scene.mode === 'white') {
       setTemperature(scene.temperature)
+      setLightMode('white')
       void sendCommand({ action: 'white', brightness, temperature: scene.temperature })
     } else {
       setHue(scene.hue)
       setSaturation(82)
-      void sendCommand({ action: 'color', brightness, hue: scene.hue, saturation: 82 })
+      setLightMode('colour')
+      void sendCommand({ action: 'color', brightness: colorBrightness, hue: scene.hue, saturation: 82 })
     }
   }
 
   const selectEffect = (effect: (typeof effects)[number]) => {
     setActiveEffect(effect.id)
+    setActiveScene('')
     setIsOn(true)
+    setLightMode('scene')
     void sendCommand({ action: 'effect', effect: effect.id, speed: effectSpeed })
   }
 
+  const changeEffectSpeed = (speed: number, final: boolean) => {
+    setEffectSpeed(speed)
+    if (final && lightMode === 'scene') live.send({ action: 'effect', effect: activeEffect, speed })
+  }
+
+  const toggleHaptics = (enabled: boolean) => {
+    setHaptics(enabled)
+    writeHapticsPreference(enabled)
+    if (enabled) Haptics.impact({ style: ImpactStyle.Light }).catch(() => undefined)
+  }
+
+  // The power button follows the lamp's color in color mode (kept saturated so the white icon stays readable)
+  // and uses the design's blue otherwise.
+  const lampColor = lightMode === 'colour' ? `hsl(${hue} ${Math.max(saturation, 55)}% 52%)` : 'hsl(222 82% 52%)'
+  const shownBrightness = lightMode === 'colour' ? colorBrightness : brightness
   const screenTitle = screen === 'customize' ? 'Light studio' : 'Settings'
 
   return (
@@ -178,19 +295,22 @@ export function LampController() {
       <div className="relative mx-auto flex min-h-dvh w-full max-w-[540px] flex-col px-5 pb-7 pt-5 sm:px-7 sm:pt-7">
         {screen === 'home' ? (
           <>
-            <header className="flex items-center justify-between">
+            <header className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.24em] text-white/35">My home</p>
-                <h1 className="mt-1 text-[28px] font-semibold tracking-[-0.04em]">Lampada</h1>
+                <div className="status-pill mt-3" data-status={connection}>
+                  <span className="status-dot" />
+                  <span>{statusCopy[connection]}</span>
+                </div>
               </div>
-              <div className="status-pill" data-status={connection}>
-                <span className="status-dot" />
-                <span>{statusCopy[connection]}</span>
-              </div>
+              <button type="button" className="settings-chip" onClick={() => setScreen('settings')}>
+                <GearIcon className="h-4 w-4" />
+                <span>Settings</span>
+              </button>
             </header>
 
-            <section className="flex flex-1 flex-col items-center justify-center py-10">
-              <div className={`lamp-aura ${isOn ? 'is-on' : ''}`} style={{ '--lamp-color': selectedColor } as CSSProperties}>
+            <section className="flex flex-1 flex-col items-center justify-center py-8">
+              <div className={`lamp-aura ${isOn ? 'is-on' : ''}`} style={{ '--lamp-color': lampColor } as CSSProperties}>
                 <button
                   type="button"
                   className={`power-button ${isOn ? 'is-on' : ''}`}
@@ -205,25 +325,16 @@ export function LampController() {
               <p className="mt-9 text-center text-[15px] font-medium text-white/65">
                 {isSending ? 'Sending command…' : isOn ? 'Light is on' : 'Light is off'}
               </p>
-              <p className="mt-1 text-center text-xs text-white/30">{brightness}% brightness</p>
-            </section>
+              <p className="mt-1 text-center text-xs text-white/30">{shownBrightness}% brightness</p>
 
-            <nav className="grid grid-cols-2 gap-3" aria-label="Lamp controls">
-              <button type="button" className="home-action primary" onClick={() => setScreen('customize')}>
+              <button type="button" className="customize-button mt-10" onClick={() => setScreen('customize')}>
                 <span className="action-icon"><SlidersIcon className="h-5 w-5" /></span>
-                <span>
+                <span className="text-left">
                   <strong>Customize</strong>
                   <small>Color, scenes & effects</small>
                 </span>
               </button>
-              <button type="button" className="home-action" onClick={() => setScreen('settings')}>
-                <span className="action-icon"><GearIcon className="h-5 w-5" /></span>
-                <span>
-                  <strong>Settings</strong>
-                  <small>Device & connection</small>
-                </span>
-              </button>
-            </nav>
+            </section>
           </>
         ) : (
           <>
@@ -263,91 +374,89 @@ export function LampController() {
                   ))}
                 </div>
 
-                <div className="mt-7 flex-1">
+                <div className="mt-8 flex-1">
                   {mode === 'white' && (
-                    <section className="control-panel" aria-labelledby="white-title">
-                      <div>
-                        <p className="eyebrow">White spectrum</p>
-                        <h2 id="white-title">Find your perfect white</h2>
-                        <p>Move from warm candlelight to crisp daylight.</p>
-                      </div>
-                      <div className="temperature-arc">
-                        <div className="temp-center">
-                          <span>{temperature < 35 ? 'Warm' : temperature > 68 ? 'Cool' : 'Natural'}</span>
-                          <strong>{2200 + Math.round(temperature * 43)}K</strong>
-                        </div>
-                      </div>
-                      <ControlRange label="Temperature" value={temperature} onChange={setTemperature} start="Warm" end="Cool" />
-                      <ControlRange label="Brightness" value={brightness} onChange={setBrightness} start="Dim" end={`${brightness}%`} />
-                      <button type="button" className="apply-button" onClick={applyWhite} disabled={isSending}>Apply white</button>
+                    <section className="studio-panel" aria-label="White light">
+                      <WhiteDial
+                        temperature={temperature}
+                        onChange={(value) => {
+                          setTemperature(value)
+                          sendWhite({ temperature: value })
+                        }}
+                      />
+                      <LevelSlider
+                        icon={<SunIcon className="h-5 w-5" />}
+                        label="Brightness"
+                        value={brightness}
+                        onChange={(value) => {
+                          setBrightness(value)
+                          sendWhite({ brightness: value })
+                        }}
+                      />
                     </section>
                   )}
 
                   {mode === 'color' && (
-                    <section className="control-panel" aria-labelledby="color-title">
-                      <div>
-                        <p className="eyebrow">Full color</p>
-                        <h2 id="color-title">Set the mood</h2>
-                        <p>Choose any hue, then tune its intensity.</p>
-                      </div>
-                      <label className="color-wheel" style={{ '--selected-color': selectedColor } as CSSProperties}>
-                        <input
-                          aria-label="Select hue"
-                          type="range"
-                          min="0"
-                          max="360"
-                          value={hue}
-                          onChange={(event) => setHue(Number(event.target.value))}
+                    <section className="studio-panel" aria-label="Color light">
+                      <ColorWheel
+                        hue={hue}
+                        saturation={saturation}
+                        onChange={(value) => {
+                          setHue(value)
+                          sendColor({ hue: value })
+                        }}
+                      />
+                      <div className="grid gap-1">
+                        <LevelSlider
+                          icon={<SunIcon className="h-5 w-5" />}
+                          label="Brightness"
+                          value={colorBrightness}
+                          track={`linear-gradient(90deg, #1b1e26, ${hsvCss(hue, saturation)})`}
+                          onChange={(value) => {
+                            setColorBrightness(value)
+                            sendColor({ brightness: value })
+                          }}
                         />
-                        <span className="color-core" />
-                      </label>
-                      <ControlRange label="Saturation" value={saturation} onChange={setSaturation} start="Soft" end={`${saturation}%`} />
-                      <ControlRange label="Brightness" value={brightness} onChange={setBrightness} start="Dim" end={`${brightness}%`} />
-                      <button
-                        type="button"
-                        className="apply-button"
-                        style={{ '--accent': selectedColor } as CSSProperties}
-                        onClick={applyColor}
-                        disabled={isSending}
-                      >
-                        Apply color
-                      </button>
+                        <LevelSlider
+                          icon={<ContrastIcon className="h-5 w-5" />}
+                          label="Saturation"
+                          value={saturation}
+                          min={0}
+                          track={`linear-gradient(90deg, #f4f4f6, ${hsvCss(hue, 100)})`}
+                          onChange={(value) => {
+                            setSaturation(value)
+                            sendColor({ saturation: value })
+                          }}
+                        />
+                      </div>
                     </section>
                   )}
 
                   {mode === 'scenes' && (
-                    <section aria-labelledby="scenes-title">
-                      <p className="eyebrow">Curated presets</p>
-                      <h2 id="scenes-title" className="section-title">Choose a scene</h2>
-                      <p className="section-copy">One tap sets the color and brightness for the moment.</p>
-                      <div className="mt-6 grid grid-cols-2 gap-3">
-                        {scenes.map((scene) => (
-                          <button
-                            key={scene.id}
-                            type="button"
-                            className={`scene-card ${activeScene === scene.id ? 'active' : ''}`}
-                            onClick={() => selectScene(scene)}
-                          >
-                            <span className="scene-swatch" style={{ background: `linear-gradient(135deg, ${scene.colors[0]}, ${scene.colors[1]})` }} />
-                            <strong>{scene.name}</strong>
-                            <small>{scene.note}</small>
-                          </button>
-                        ))}
-                      </div>
+                    <section aria-label="Scenes" className="grid grid-cols-2 gap-3">
+                      {scenes.map((scene) => (
+                        <button
+                          key={scene.id}
+                          type="button"
+                          className={`scene-card ${activeScene === scene.id ? 'active' : ''}`}
+                          onClick={() => selectScene(scene)}
+                        >
+                          <span className="scene-swatch" style={{ background: `linear-gradient(135deg, ${scene.colors[0]}, ${scene.colors[1]})` }} />
+                          <strong>{scene.name}</strong>
+                          <small>{scene.note}</small>
+                        </button>
+                      ))}
                     </section>
                   )}
 
                   {mode === 'effects' && (
-                    <section aria-labelledby="effects-title">
-                      <p className="eyebrow">Dynamic light</p>
-                      <h2 id="effects-title" className="section-title">Add some movement</h2>
-                      <p className="section-copy">Effects depend on the scene support in your bulb firmware.</p>
-                      <div className="mt-6 space-y-3">
+                    <section aria-label="Effects">
+                      <div className="space-y-3">
                         {effects.map((effect) => (
                           <button
                             key={effect.id}
                             type="button"
-                            className={`effect-card ${activeEffect === effect.id ? 'active' : ''}`}
+                            className={`effect-card ${lightMode === 'scene' && activeEffect === effect.id ? 'active' : ''}`}
                             onClick={() => selectEffect(effect)}
                           >
                             <span className="effect-dot" style={{ backgroundColor: effect.color, boxShadow: `0 0 22px ${effect.color}` }} />
@@ -359,55 +468,35 @@ export function LampController() {
                           </button>
                         ))}
                       </div>
-                      <div className="control-panel mt-4">
-                        <ControlRange label="Effect speed" value={effectSpeed} onChange={setEffectSpeed} start="Slow" end="Fast" />
-                        <button
-                          type="button"
-                          className="apply-button"
-                          onClick={() => void sendCommand({ action: 'effect', effect: activeEffect, speed: effectSpeed })}
-                          disabled={isSending}
-                        >
-                          Apply effect
-                        </button>
+                      <div className="mt-6">
+                        <LevelSlider
+                          icon={<SpeedIcon className="h-5 w-5" />}
+                          label="Effect speed"
+                          value={effectSpeed}
+                          onChange={changeEffectSpeed}
+                        />
                       </div>
                     </section>
                   )}
                 </div>
               </div>
             ) : (
-              <Settings connection={connection} lastError={lastError} onCheck={checkConnection} />
+              <Settings
+                connection={connection}
+                lastError={lastError}
+                onCheck={checkConnection}
+                haptics={haptics}
+                onHapticsChange={toggleHaptics}
+              />
             )}
           </>
         )}
       </div>
-    </main>
-  )
-}
 
-function ControlRange({
-  label,
-  value,
-  onChange,
-  start,
-  end,
-}: {
-  label: string
-  value: number
-  onChange: (value: number) => void
-  start: string
-  end: string
-}) {
-  return (
-    <label className="range-control">
-      <span className="flex items-center justify-between">
-        <strong>{label}</strong>
-        <span>{end}</span>
-      </span>
-      <input type="range" min="1" max="100" value={value} onChange={(event) => onChange(Number(event.target.value))} />
-      <span className="flex justify-between text-[10px] uppercase tracking-[0.14em] text-white/25">
-        <span>{start}</span><span>Max</span>
-      </span>
-    </label>
+      <div className={`exit-toast ${exitHint ? 'show' : ''}`} role="status" aria-live="polite">
+        {exitHint ? 'Tap again to exit' : ''}
+      </div>
+    </main>
   )
 }
 
@@ -415,10 +504,14 @@ function Settings({
   connection,
   lastError,
   onCheck,
+  haptics,
+  onHapticsChange,
 }: {
   connection: Connection
   lastError: string
   onCheck: () => Promise<boolean>
+  haptics: boolean
+  onHapticsChange: (enabled: boolean) => void
 }) {
   const [config, setConfig] = useState<LampConfig | null>(null)
   const [deviceId, setDeviceId] = useState('')
@@ -480,24 +573,20 @@ function Settings({
   return (
     <section className="mt-8" aria-labelledby="settings-title">
       <div className="settings-status">
-        <div className="device-glyph"><PowerIcon className="h-7 w-7" /></div>
+        <div className="device-glyph"><BulbIcon className="h-7 w-7" /></div>
         <div className="flex-1">
           <h2 id="settings-title">Lampada</h2>
           <p>{statusCopy[connection]}</p>
         </div>
         <span className="status-dot" data-status={connection} />
       </div>
-      {lastError && connection !== 'connected' && (
+      {lastError && connection !== 'connected' && connection !== 'checking' && (
         <p className="form-message" data-kind="error">{lastError}</p>
       )}
 
       <form className="settings-card mt-4" onSubmit={save}>
-        <p className="eyebrow">Local connection</p>
-        <h3>Your Tuya bulb</h3>
-        <p>
-          The app talks to the bulb directly over your Wi-Fi. The phone must be on the same network as the lamp.
-          The local key is stored only on this device.
-        </p>
+        <h3>Connection</h3>
+        <p>Same Wi-Fi as the lamp. The key stays on this phone.</p>
         <div className="mt-5 grid gap-3">
           <label className="field">
             <span>Device ID</span>
@@ -537,27 +626,24 @@ function Settings({
       </form>
 
       <div className="settings-card mt-4">
-        <p className="eyebrow">Data points</p>
-        <h3>Bulb mapping</h3>
-        <dl className="mt-5 space-y-3">
-          <SettingRow term="Power DPS" value="20" />
-          <SettingRow term="Mode DPS" value="21" />
-          <SettingRow term="Color DPS" value="24" />
-          <SettingRow term="Scene DPS" value="25" />
-          <SettingRow term="Running as" value={isNativeApp ? 'Android app' : 'Browser preview (simulated lamp)'} />
-        </dl>
+        <h3>Preferences</h3>
+        <label className="toggle-row mt-4">
+          <span>
+            <strong>Haptic feedback</strong>
+            <small>Vibrate when turning the lamp on or off</small>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="toggle"
+            checked={haptics}
+            onChange={(e) => onHapticsChange(e.target.checked)}
+          />
+        </label>
       </div>
 
       <button type="button" className="secondary-button mt-4" onClick={check} disabled={busy}>Check connection again</button>
+      {!isNativeApp && <p className="mt-4 text-center text-[10px] text-white/25">Browser preview · simulated lamp</p>}
     </section>
-  )
-}
-
-function SettingRow({ term, value }: { term: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 first:border-0 first:pt-0">
-      <dt className="text-sm text-white/40">{term}</dt>
-      <dd className="text-sm font-medium text-white/80">{value}</dd>
-    </div>
   )
 }

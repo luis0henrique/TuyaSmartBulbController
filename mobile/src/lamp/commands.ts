@@ -1,4 +1,4 @@
-// Translates UI actions into Tuya data points (DPS).
+// Translates UI actions into Tuya data points (DPS) and back.
 // Ported from the Figma Make server route (src/app/api/tuya/route.ts).
 
 export const DPS = {
@@ -17,6 +17,17 @@ export type LampAction =
   | { action: 'effect'; effect: string; speed: number }
 
 export type DpsMap = Record<string, string | number | boolean>
+
+/** UI-friendly lamp state. All levels are percentages (0–100), hue is 0–360. */
+export interface LampState {
+  isOn?: boolean
+  mode?: 'white' | 'colour' | 'scene' | string
+  brightness?: number
+  temperature?: number
+  hue?: number
+  saturation?: number
+  colorBrightness?: number
+}
 
 function clamp(value: unknown, min: number, max: number) {
   const number = typeof value === 'number' ? value : Number.NaN
@@ -47,11 +58,11 @@ export function buildDps(input: LampAction): DpsMap {
     data[DPS.power] = true
     data[DPS.mode] = 'white'
     data[DPS.brightness] = clamp(input.brightness, 1, 100) * 10
-    data[DPS.temperature] = clamp(input.temperature, 1, 100) * 10
+    data[DPS.temperature] = clamp(input.temperature, 0, 100) * 10
   } else if (input.action === 'color') {
+    // In colour mode the brightness is the V part of the color value.
     data[DPS.power] = true
     data[DPS.mode] = 'colour'
-    data[DPS.brightness] = clamp(input.brightness, 1, 100) * 10
     data[DPS.color] = colorValue(input.hue, input.saturation, input.brightness)
   } else if (input.action === 'effect' && input.effect in effectValues) {
     const speed = clamp(input.speed, 1, 100)
@@ -63,4 +74,27 @@ export function buildDps(input: LampAction): DpsMap {
   }
 
   return data
+}
+
+/** Reads the lamp's reported data points into UI state. Unknown or missing values are left out. */
+export function parseDps(dps: DpsMap | undefined): LampState {
+  const state: LampState = {}
+  if (!dps) return state
+  const percent = (value: unknown) =>
+    typeof value === 'number' ? Math.min(100, Math.max(0, Math.round(value / 10))) : undefined
+
+  if (typeof dps[DPS.power] === 'boolean') state.isOn = dps[DPS.power] as boolean
+  if (typeof dps[DPS.mode] === 'string') state.mode = dps[DPS.mode] as string
+  const brightness = percent(dps[DPS.brightness])
+  if (brightness !== undefined) state.brightness = Math.max(1, brightness)
+  const temperature = percent(dps[DPS.temperature])
+  if (temperature !== undefined) state.temperature = temperature
+
+  const color = dps[DPS.color]
+  if (typeof color === 'string' && /^[0-9a-f]{12}$/i.test(color)) {
+    state.hue = Math.min(360, parseInt(color.slice(0, 4), 16))
+    state.saturation = Math.min(100, Math.round(parseInt(color.slice(4, 8), 16) / 10))
+    state.colorBrightness = Math.max(1, Math.min(100, Math.round(parseInt(color.slice(8, 12), 16) / 10)))
+  }
+  return state
 }

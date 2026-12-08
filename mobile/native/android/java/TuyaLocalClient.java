@@ -28,6 +28,10 @@ import javax.crypto.spec.SecretKeySpec;
  * It talks directly to the device on TCP port 6668 using the device's local key,
  * so no Tuya cloud or intermediate server is involved.
  *
+ * The connection (and, for 3.4/3.5, the negotiated session key) is kept open between
+ * calls so rapid commands, such as dragging a color wheel, don't pay for a new
+ * handshake each time. Call {@link #close()} when idle. Not thread-safe: use one thread.
+ *
  * This class has no Android dependencies so it can be unit-tested on a plain JVM.
  * JSON is passed in and out as strings; parsing is left to the caller.
  */
@@ -129,27 +133,29 @@ public final class TuyaLocalClient {
 
     /** Reads the device status. Returns the decoded JSON payload (contains "dps"). */
     public String queryStatus() throws IOException {
-        connect();
-        try {
-            if (isV34Plus()) {
-                send(DP_QUERY_NEW, "{}".getBytes(StandardCharsets.UTF_8));
-            } else {
-                String t = String.valueOf(System.currentTimeMillis() / 1000);
-                String json = "{\"gwId\":" + q(deviceId) + ",\"devId\":" + q(deviceId)
-                        + ",\"uid\":" + q(deviceId) + ",\"t\":" + q(t) + "}";
-                send(DP_QUERY, json.getBytes(StandardCharsets.UTF_8));
-            }
-            long deadline = System.currentTimeMillis() + readTimeoutMs;
-            while (System.currentTimeMillis() < deadline) {
-                Frame frame = receive(deadline);
-                if (frame == null) break;
-                String json = decodePayload(frame);
-                if (json != null && json.contains("\"dps\"")) return json;
-            }
-            throw new TuyaException("NO_RESPONSE", "The lamp did not return its status.");
-        } finally {
-            close();
+        return withConnection(this::doQueryStatus);
+    }
+
+    private String doQueryStatus() throws IOException {
+        drainPending();
+        if (isV34Plus()) {
+            send(DP_QUERY_NEW, "{}".getBytes(StandardCharsets.UTF_8));
+        } else {
+            String t = String.valueOf(System.currentTimeMillis() / 1000);
+            String json = "{\"gwId\":" + q(deviceId) + ",\"devId\":" + q(deviceId)
+                    + ",\"uid\":" + q(deviceId) + ",\"t\":" + q(t) + "}";
+            send(DP_QUERY, json.getBytes(StandardCharsets.UTF_8));
         }
+        long deadline = System.currentTimeMillis() + readTimeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Frame frame = receive(deadline);
+            if (frame == null) break;
+            // Ignore status pushes left over from earlier commands.
+            if (frame.cmd != DP_QUERY && frame.cmd != DP_QUERY_NEW) continue;
+            String json = decodePayload(frame);
+            if (json != null && json.contains("\"dps\"")) return json;
+        }
+        throw new TuyaException("NO_RESPONSE", "The lamp did not return its status.");
     }
 
     /**
@@ -159,43 +165,55 @@ public final class TuyaLocalClient {
      * @return the status JSON the device pushed back, or "{}" if it only acknowledged
      */
     public String setDps(String dpsJson) throws IOException {
-        connect();
-        try {
-            if (isV34Plus()) {
-                long t = System.currentTimeMillis() / 1000;
-                String json = "{\"protocol\":5,\"t\":" + t + ",\"data\":{\"dps\":" + dpsJson + "}}";
-                send(CONTROL_NEW, json.getBytes(StandardCharsets.UTF_8));
-            } else {
-                String t = String.valueOf(System.currentTimeMillis() / 1000);
-                String json = "{\"devId\":" + q(deviceId) + ",\"uid\":" + q(deviceId)
-                        + ",\"t\":" + q(t) + ",\"dps\":" + dpsJson + "}";
-                send(CONTROL, json.getBytes(StandardCharsets.UTF_8));
-            }
-            boolean acknowledged = false;
-            String status = null;
-            long deadline = System.currentTimeMillis() + readTimeoutMs;
-            while (System.currentTimeMillis() < deadline) {
-                Frame frame = receive(deadline);
-                if (frame == null) break;
-                if (frame.cmd == CONTROL || frame.cmd == CONTROL_NEW) {
-                    acknowledged = true;
-                    String json = decodePayload(frame);
-                    if (json != null && json.contains("\"dps\"")) status = json;
-                } else if (frame.cmd == STATUS) {
-                    String json = decodePayload(frame);
-                    if (json != null && json.contains("\"dps\"")) status = json;
-                }
-                if (acknowledged && status != null) break;
-                // Once acknowledged, wait only briefly for the follow-up status push.
-                if (acknowledged) deadline = Math.min(deadline, System.currentTimeMillis() + 600);
-            }
-            if (!acknowledged && status == null) {
-                throw new TuyaException("NO_RESPONSE", "The lamp did not confirm the command.");
-            }
-            return status != null ? status : "{}";
-        } finally {
-            close();
+        return withConnection(() -> doSetDps(dpsJson));
+    }
+
+    private String doSetDps(String dpsJson) throws IOException {
+        drainPending();
+        if (isV34Plus()) {
+            long t = System.currentTimeMillis() / 1000;
+            String json = "{\"protocol\":5,\"t\":" + t + ",\"data\":{\"dps\":" + dpsJson + "}}";
+            send(CONTROL_NEW, json.getBytes(StandardCharsets.UTF_8));
+        } else {
+            String t = String.valueOf(System.currentTimeMillis() / 1000);
+            String json = "{\"devId\":" + q(deviceId) + ",\"uid\":" + q(deviceId)
+                    + ",\"t\":" + q(t) + ",\"dps\":" + dpsJson + "}";
+            send(CONTROL, json.getBytes(StandardCharsets.UTF_8));
         }
+        // Return as soon as the lamp acknowledges, so live controls stay responsive.
+        // The status push that usually follows is skipped by the next call.
+        long deadline = System.currentTimeMillis() + readTimeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Frame frame = receive(deadline);
+            if (frame == null) break;
+            if (frame.cmd == CONTROL || frame.cmd == CONTROL_NEW) {
+                String json = decodePayload(frame);
+                return json != null && json.contains("\"dps\"") ? json : "{}";
+            }
+            if (frame.cmd == STATUS) {
+                // Some firmware skips the ack and only pushes the new state. Accept it only
+                // if it reports exactly what we sent, not a late push from an earlier command.
+                String json = decodePayload(frame);
+                if (json != null && reportsAll(json, dpsJson)) return json;
+            }
+        }
+        throw new TuyaException("NO_RESPONSE", "The lamp did not confirm the command.");
+    }
+
+    /**
+     * True when the status JSON contains every "key":value pair of the flat dps object we sent.
+     * The dps we send are simple (strings without commas, numbers, booleans).
+     */
+    static boolean reportsAll(String statusJson, String dpsJson) {
+        String status = statusJson.replaceAll("\\s", "");
+        String body = dpsJson.trim();
+        if (body.startsWith("{")) body = body.substring(1);
+        if (body.endsWith("}")) body = body.substring(0, body.length() - 1);
+        if (body.isEmpty()) return false;
+        for (String pair : body.split(",")) {
+            if (!status.contains(pair.replaceAll("\\s", ""))) return false;
+        }
+        return true;
     }
 
     // ---------------------------------------------------------------------
@@ -208,6 +226,44 @@ public final class TuyaLocalClient {
 
     private boolean isV35() {
         return "3.5".equals(version);
+    }
+
+    private interface Operation {
+        String run() throws IOException;
+    }
+
+    /** Runs an operation on the open connection, reconnecting once if a reused one went stale. */
+    private String withConnection(Operation op) throws IOException {
+        boolean reused = isConnected();
+        if (!reused) connect();
+        try {
+            return op.run();
+        } catch (TuyaException e) {
+            close();
+            if (!reused || "BAD_KEY".equals(e.code) || "UNSUPPORTED".equals(e.code)) throw e;
+        } catch (IOException e) {
+            close();
+            if (!reused) throw e;
+        }
+        // The lamp probably dropped the idle connection: start a fresh session and retry once.
+        connect();
+        try {
+            return op.run();
+        } catch (IOException e) {
+            close();
+            throw e;
+        }
+    }
+
+    /** Discards messages that arrived since the last call (for example status pushes). */
+    private void drainPending() throws IOException {
+        while (in.available() > 0) {
+            if (receive(System.currentTimeMillis() + 300) == null) break;
+        }
+    }
+
+    public boolean isConnected() {
+        return socket != null && socket.isConnected() && !socket.isClosed();
     }
 
     private void connect() throws IOException {
@@ -225,10 +281,18 @@ public final class TuyaLocalClient {
         socket = s;
         in = new DataInputStream(s.getInputStream());
         out = s.getOutputStream();
-        if (isV34Plus()) negotiateSessionKey();
+        if (isV34Plus()) {
+            try {
+                negotiateSessionKey();
+            } catch (IOException e) {
+                close();
+                throw e;
+            }
+        }
     }
 
-    private void close() {
+    /** Closes the connection. The next call reconnects automatically. */
+    public void close() {
         if (socket != null) {
             try { socket.close(); } catch (IOException ignored) { }
         }

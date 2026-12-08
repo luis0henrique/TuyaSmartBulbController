@@ -28,6 +28,12 @@ Open **Settings** in the app and enter:
 The phone must be on the same Wi-Fi network as the bulb.
 The settings, including the local key, are stored only in the app's private storage on the phone.
 
+## Using the app
+
+- **Home**: tap the power button (with optional haptic feedback, see Settings).
+- **Customize → White / Color**: drag the wheel or the sliders; the lamp follows live, no Apply button.
+- **Back button**: from Customize or Settings returns home; on home, press twice within 2 seconds to exit.
+
 ## Project layout
 
 ```
@@ -35,10 +41,13 @@ mobile/
   src/LampController.tsx     UI from Figma Make (fetch calls replaced by the native bridge,
                              Settings screen turned into a setup form)
   src/lamp/commands.ts       UI action -> Tuya data points (ported from src/app/api/tuya/route.ts)
-  src/lamp/tuya.ts           Bridge to the native plugin (+ simulated lamp for browser preview)
+  src/lamp/tuya.ts           Bridge to the native plugin, live sender (+ simulated lamp for browser preview)
+  src/lamp/colors.ts         On-screen color previews
+  src/components/Dials.tsx   White temperature dial, color wheel, sliders
   native/android/java/       Native code copied into the generated Android project:
-    TuyaLocalClient.java       Tuya LAN protocol 3.3/3.4/3.5 (TCP 6668, AES, session key)
-    TuyaLocalPlugin.java       Capacitor plugin "TuyaLocal"
+    TuyaLocalClient.java       Tuya LAN protocol 3.3/3.4/3.5 (TCP 6668, AES, session key);
+                               keeps the connection open between commands for live controls
+    TuyaLocalPlugin.java       Capacitor plugin "TuyaLocal" (closes the connection after 5 s idle)
     MainActivity.java          Registers the plugin
   native/android/debug.keystore  Fixed debug key so updates install over old builds
   scripts/prepare-android.mjs    Generates android/ and copies the native code into it

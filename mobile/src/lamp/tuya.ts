@@ -3,7 +3,7 @@
 // In a desktop browser (npm run dev) a simulated lamp is used so the UI can be previewed.
 
 import { Capacitor, registerPlugin, WebPlugin } from '@capacitor/core'
-import { buildDps, DPS, type DpsMap, type LampAction } from './commands'
+import { buildDps, DPS, parseDps, type DpsMap, type LampAction, type LampState } from './commands'
 
 export type ProtocolVersion = '3.3' | '3.4' | '3.5'
 
@@ -31,7 +31,13 @@ interface TuyaLocalPlugin {
 
 class TuyaLocalWeb extends WebPlugin implements TuyaLocalPlugin {
   private config: LampConfig = { deviceId: '', ip: '', version: '3.5', hasKey: false }
-  private state: DpsMap = { [DPS.power]: true }
+  private state: DpsMap = {
+    [DPS.power]: true,
+    [DPS.mode]: 'white',
+    [DPS.brightness]: 780,
+    [DPS.temperature]: 560,
+    [DPS.color]: '00de033403e8',
+  }
 
   async getConfig() {
     return this.config
@@ -54,9 +60,9 @@ class TuyaLocalWeb extends WebPlugin implements TuyaLocalPlugin {
 
   async setDps({ dps }: { dps: DpsMap }) {
     this.ensureConfigured()
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    await new Promise((resolve) => setTimeout(resolve, 60))
     this.state = { ...this.state, ...dps }
-    return { json: JSON.stringify({ dps }) }
+    return { json: '{}' }
   }
 
   private ensureConfigured() {
@@ -72,7 +78,7 @@ const TuyaLocal = registerPlugin<TuyaLocalPlugin>('TuyaLocal', {
 export const isNativeApp = Capacitor.isNativePlatform()
 
 export type LampResult =
-  | { ok: true; isOn?: boolean }
+  | { ok: true; state: LampState }
   | { ok: false; configured: boolean; message: string }
 
 function errorResult(error: unknown): LampResult {
@@ -81,14 +87,12 @@ function errorResult(error: unknown): LampResult {
   return { ok: false, configured: code !== 'NOT_CONFIGURED', message }
 }
 
-function readPower(json: string): boolean | undefined {
+function readState(json: string): LampState {
   try {
     const parsed = JSON.parse(json) as { dps?: DpsMap; data?: { dps?: DpsMap } }
-    const dps = parsed.dps ?? parsed.data?.dps
-    const value = dps?.[DPS.power]
-    return typeof value === 'boolean' ? value : undefined
+    return parseDps(parsed.dps ?? parsed.data?.dps)
   } catch {
-    return undefined
+    return {}
   }
 }
 
@@ -99,7 +103,7 @@ export const lamp = {
   async status(): Promise<LampResult> {
     try {
       const { json } = await TuyaLocal.getStatus()
-      return { ok: true, isOn: readPower(json) }
+      return { ok: true, state: readState(json) }
     } catch (error) {
       return errorResult(error)
     }
@@ -108,9 +112,38 @@ export const lamp = {
   async send(action: LampAction): Promise<LampResult> {
     try {
       const { json } = await TuyaLocal.setDps({ dps: buildDps(action) })
-      return { ok: true, isOn: readPower(json) }
+      return { ok: true, state: readState(json) }
     } catch (error) {
       return errorResult(error)
     }
   },
+}
+
+/**
+ * Sends a stream of commands (for example while dragging a wheel) without queueing them up:
+ * at most one command is in flight, and only the newest pending value is sent next.
+ */
+export function createLiveSender(onResult: (result: LampResult) => void) {
+  let inFlight = false
+  let pending: LampAction | null = null
+
+  const pump = async () => {
+    if (inFlight || !pending) return
+    const action = pending
+    pending = null
+    inFlight = true
+    try {
+      onResult(await lamp.send(action))
+    } finally {
+      inFlight = false
+      void pump()
+    }
+  }
+
+  return {
+    send(action: LampAction) {
+      pending = action
+      void pump()
+    },
+  }
 }
