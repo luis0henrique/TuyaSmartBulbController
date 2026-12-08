@@ -12,6 +12,11 @@ on:
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
+# Cancel an older build of the same branch when a newer commit arrives.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
