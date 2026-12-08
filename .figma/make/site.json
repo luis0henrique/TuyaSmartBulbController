@@ -1,0 +1,10 @@
+{
+  "description": "Control a Tuya smart bulb with one-tap power, connection status, white and RGB color controls, scenes, and lighting effects.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
