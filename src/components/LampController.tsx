@@ -6,6 +6,9 @@ type Screen = 'home' | 'customize' | 'settings'
 type Mode = 'white' | 'color' | 'scenes' | 'effects'
 type Connection = 'checking' | 'connected' | 'offline' | 'setup'
 
+type LampAddress = { ip: string; source: 'saved' | 'configured' | 'discovered' }
+type ApiResult = { ok?: boolean; configured?: boolean; isOn?: boolean; address?: LampAddress }
+
 type IconProps = { className?: string }
 
 function PowerIcon({ className = '' }: IconProps) {
@@ -87,6 +90,7 @@ export function LampController() {
   const [isOn, setIsOn] = useState(true)
   const [connection, setConnection] = useState<Connection>('checking')
   const [isSending, setIsSending] = useState(false)
+  const [address, setAddress] = useState<LampAddress | null>(null)
   const [brightness, setBrightness] = useState(78)
   const [temperature, setTemperature] = useState(56)
   const [hue, setHue] = useState(222)
@@ -103,8 +107,9 @@ export function LampController() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       })
-      const result = (await response.json()) as { ok?: boolean; configured?: boolean }
+      const result = (await response.json()) as ApiResult
       setConnection(result.ok ? 'connected' : result.configured === false ? 'setup' : 'offline')
+      if (result.address) setAddress(result.address)
       return Boolean(result.ok)
     } catch {
       setConnection('offline')
@@ -118,9 +123,10 @@ export function LampController() {
     let active = true
     fetch('/api/tuya', { cache: 'no-store' })
       .then(async (response) => {
-        const result = (await response.json()) as { ok?: boolean; configured?: boolean; isOn?: boolean }
+        const result = (await response.json()) as ApiResult
         if (!active) return
         setConnection(result.ok ? 'connected' : result.configured === false ? 'setup' : 'offline')
+        if (result.address) setAddress(result.address)
         if (typeof result.isOn === 'boolean') setIsOn(result.isOn)
       })
       .catch(() => active && setConnection('offline'))
@@ -368,7 +374,7 @@ export function LampController() {
                 </div>
               </div>
             ) : (
-              <Settings connection={connection} onCheck={() => window.location.reload()} />
+              <Settings connection={connection} address={address} onCheck={() => window.location.reload()} />
             )}
           </>
         )}
@@ -404,7 +410,21 @@ function ControlRange({
   )
 }
 
-function Settings({ connection, onCheck }: { connection: Connection; onCheck: () => void }) {
+const addressSourceCopy: Record<LampAddress['source'], string> = {
+  saved: 'Last known address',
+  configured: 'From TUYA_DEVICE_IP',
+  discovered: 'Found automatically',
+}
+
+function Settings({
+  connection,
+  address,
+  onCheck,
+}: {
+  connection: Connection
+  address: LampAddress | null
+  onCheck: () => void
+}) {
   return (
     <section className="mt-8" aria-labelledby="settings-title">
       <div className="settings-status">
@@ -423,6 +443,8 @@ function Settings({ connection, onCheck }: { connection: Connection; onCheck: ()
           Commands are sent by the server. Your device key is never included in the browser bundle or saved in this interface.
         </p>
         <dl className="mt-5 space-y-3">
+          <SettingRow term="Lamp address" value={address ? address.ip : connection === 'checking' ? 'Searching…' : 'Unknown'} />
+          {address && <SettingRow term="Address source" value={addressSourceCopy[address.source]} />}
           <SettingRow term="Protocol" value="Tuya LAN 3.5" />
           <SettingRow term="Power DPS" value="20" />
           <SettingRow term="Color DPS" value="24" />
@@ -433,7 +455,10 @@ function Settings({ connection, onCheck }: { connection: Connection; onCheck: ()
       <div className="settings-card mt-4">
         <p className="eyebrow">Environment</p>
         <h3>Required server variables</h3>
-        <p>Add these in Make settings, not in source code. The server must also be able to reach the bulb on the same LAN.</p>
+        <p>
+          Add these in Make settings, not in source code. The server must also be able to reach the bulb on the same LAN.
+          TUYA_DEVICE_IP is optional: if the lamp gets a new address, the server finds it on the network and remembers it.
+        </p>
         <div className="mt-4 grid gap-2">
           {['TUYA_DEVICE_ID', 'TUYA_DEVICE_KEY', 'TUYA_DEVICE_IP', 'TUYA_DEVICE_VERSION'].map((name) => (
             <code key={name}>{name}</code>

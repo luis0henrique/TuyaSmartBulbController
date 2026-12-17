@@ -1,6 +1,6 @@
 import 'server-only'
 
-import TuyAPI from 'tuyapi'
+import { getDeviceConfig, withLamp } from '@/lib/tuya/connection'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -20,15 +20,6 @@ type TuyaAction =
   | { action: 'color'; brightness: number; hue: number; saturation: number }
   | { action: 'effect'; effect: 'breathe' | 'candle' | 'prism'; speed: number }
 
-function getConfig() {
-  const id = process.env.TUYA_DEVICE_ID
-  const key = process.env.TUYA_DEVICE_KEY
-  const ip = process.env.TUYA_DEVICE_IP
-  const version = process.env.TUYA_DEVICE_VERSION ?? '3.5'
-  if (!id || !key || !ip) return null
-  return { id, key, ip, version }
-}
-
 function clamp(value: unknown, min: number, max: number) {
   const number = typeof value === 'number' ? value : Number.NaN
   if (!Number.isFinite(number)) throw new Error('Invalid numeric value')
@@ -43,41 +34,25 @@ function colorValue(hue: number, saturation: number, brightness: number) {
   return `${hex(clamp(hue, 0, 360))}${hex(clamp(saturation, 0, 100) * 10)}${hex(clamp(brightness, 1, 100) * 10)}`
 }
 
-async function withDevice<T>(operation: (device: TuyAPI) => Promise<T>) {
-  const config = getConfig()
-  if (!config) throw new Error('NOT_CONFIGURED')
-
-  const device = new TuyAPI({ ...config, issueGetOnConnect: false })
-  try {
-    await Promise.race([
-      device.connect(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('CONNECTION_TIMEOUT')), 4500)),
-    ])
-    return await operation(device)
-  } finally {
-    device.disconnect()
-  }
-}
-
 function safeError(error: unknown) {
   if (error instanceof Error && error.message === 'NOT_CONFIGURED') {
     return Response.json({ ok: false, configured: false, message: 'Tuya server variables are not configured.' }, { status: 503 })
   }
   return Response.json(
-    { ok: false, configured: true, message: 'The lamp could not be reached. Confirm it is online and on the same LAN.' },
+    { ok: false, configured: true, message: 'The lamp could not be found on the local network. Confirm it is powered on and on the same Wi-Fi.' },
     { status: 503 },
   )
 }
 
 export async function GET() {
-  if (!getConfig()) {
+  if (!getDeviceConfig()) {
     return Response.json({ ok: false, configured: false })
   }
 
   try {
-    const status = await withDevice((device) => device.get({ schema: true }))
+    const { result: status, address } = await withLamp((device) => device.get({ schema: true }))
     const schema = typeof status === 'object' && status && 'dps' in status ? status.dps : {}
-    return Response.json({ ok: true, configured: true, isOn: schema[String(dps.power)] === true })
+    return Response.json({ ok: true, configured: true, isOn: schema[String(dps.power)] === true, address })
   } catch (error) {
     return safeError(error)
   }
@@ -123,8 +98,8 @@ export async function POST(request: Request) {
       return Response.json({ ok: false, message: 'Unsupported command.' }, { status: 400 })
     }
 
-    await withDevice((device) => device.set({ multiple: true, data }))
-    return Response.json({ ok: true, configured: true })
+    const { address } = await withLamp((device) => device.set({ multiple: true, data }))
+    return Response.json({ ok: true, configured: true, address })
   } catch (error) {
     if (error instanceof Error && error.message === 'Invalid numeric value') {
       return Response.json({ ok: false, message: error.message }, { status: 400 })
