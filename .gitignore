@@ -21,3 +21,6 @@ logs/
 # beside it.
 /.plugins/
 /.opencode-skills/
+
+# Lamp address remembered by the server (see src/lib/tuya/address-store.ts)
+/.tuya/
